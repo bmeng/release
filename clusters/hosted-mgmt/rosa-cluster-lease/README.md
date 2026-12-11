@@ -20,7 +20,7 @@ this uses ConfigMaps as lightweight state tracking for lease management.
 - `rosa-cluster-lease/status` - `available`, `in-use`, `provisioning`, `maintenance`, `error`
 - `rosa-cluster-lease/type` - cluster type (e.g., `classic-sts`)
 - `rosa-cluster-lease/env` - OCM environment (`staging`, `integration`)
-- `rosa-cluster-lease/region` - AWS region
+- `rosa-cluster-lease/region` - cloud provider region
 - `rosa-cluster-lease/version` - OCP minor version (e.g., `4.22`)
 
 ## Metrics
@@ -116,6 +116,29 @@ count by (
 These metrics describe inventory occupancy. Checkout demand metrics such as
 waiters, wait duration, and timeouts require separate instrumentation in the
 checkout path.
+
+## Capacity mode
+
+The controller supports static and autoscaled capacity. The
+`autoscaling-enabled` flag in `rosa-cluster-lease-config` selects the mode and
+can be overridden for one controller run with `AUTOSCALING_ENABLED`.
+
+- Static mode reads the explicit `desired-clusters` list from
+  `rosa-cluster-lease-config`.
+- Autoscaling mode reads pool policies from
+  `rosa-cluster-lease-autoscaling-config`. Each policy is keyed by cluster
+  `type` and OCM `env` and defines a deterministic name prefix, cluster
+  settings, minimum and maximum replicas, scale-up and scale-down utilization
+  thresholds, and observation windows.
+
+The controller queries the hosted-mgmt Thanos API for the peak percentage of
+usable clusters that were in use during each observation window. It changes a
+pool by at most one cluster per reconciliation, except when bootstrapping a
+pool to its minimum. It waits for provisioning to settle before making another
+utilization-based decision, and decommissioning continues to wait until a
+cluster is no longer in use. A pool with no usable capacity holds its current
+size so health reconciliation can recover it. If a required metrics query
+fails, the controller exits without applying an autoscaled desired state.
 
 ## Step registry refs
 

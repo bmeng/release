@@ -95,6 +95,8 @@ trap 'cancel_provisioning 130' INT
 LEASE_NAMESPACE="${LEASE_NAMESPACE:-rosa-cluster-lease}"
 LEASE_HOST_KUBECONFIG="/etc/rosa-cluster-lease-manager/kubeconfig"
 OCM_LOGIN_ENV="${OCM_LOGIN_ENV:-staging}"
+AUTOSCALING_ENABLED="${AUTOSCALING_ENABLED:-}"
+METRICS_URL="${METRICS_URL:-}"
 STALE_LEASE_HOURS="${STALE_LEASE_HOURS:-1}"
 ERROR_REPLACE_HOURS="${ERROR_REPLACE_HOURS:-1}"
 MAX_CLUSTER_AGE_HOURS="${MAX_CLUSTER_AGE_HOURS:-0}"
@@ -117,6 +119,288 @@ dry_run_guard() {
         return 0
     fi
     return 1
+}
+
+yaml_item_to_json() {
+    (( $# == 0 )) && return
+    jq -cn --args '
+        $ARGS.positional as $fields
+        | reduce range(0; $fields | length; 2) as $index
+            ({}; . + {($fields[$index]): $fields[$index + 1]})
+    ' "$@"
+}
+
+parse_yaml_list() {
+    local line key value have_item=false
+    local -a fields=()
+
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        # Ignore blank lines and full-line comments.
+        value="${line#"${line%%[![:space:]]*}"}"
+        [[ -z "${value}" || "${value}" == \#* ]] && continue
+
+        if [[ "${line}" =~ ^[[:space:]]*-[[:space:]]+([[:alnum:]_][[:alnum:]_-]*):[[:space:]]*(.*)$ ]]; then
+            if [[ "${have_item}" == "true" ]]; then
+                yaml_item_to_json "${fields[@]}"
+            fi
+            fields=()
+            have_item=true
+            key="${BASH_REMATCH[1]}"
+            value="${BASH_REMATCH[2]}"
+        elif [[ "${have_item}" == "true" && "${line}" =~ ^[[:space:]]+([[:alnum:]_][[:alnum:]_-]*):[[:space:]]*(.*)$ ]]; then
+            key="${BASH_REMATCH[1]}"
+            value="${BASH_REMATCH[2]}"
+        else
+            echo "ERROR: Unexpected autoscaling configuration line: ${line}" >&2
+            return 1
+        fi
+
+        # These ConfigMap values intentionally support only scalar strings.
+        value="${value#"${value%%[![:space:]]*}"}"
+        value="${value%"${value##*[![:space:]]}"}"
+        if (( ${#value} >= 2 )) && [[ "${value:0:1}" == '"' && "${value: -1}" == '"' ]]; then
+            value="${value:1:${#value}-2}"
+        fi
+        fields+=("${key}" "${value}")
+    done
+
+    if [[ "${have_item}" == "true" ]]; then
+        yaml_item_to_json "${fields[@]}"
+    fi
+}
+
+METRICS_TOKEN=""
+
+init_metrics_client() {
+    local thanos_host
+
+    if [[ -z "${METRICS_URL}" ]]; then
+        if ! thanos_host=$(lease_oc get route thanos-querier -n openshift-monitoring -o jsonpath='{.spec.host}' 2>/dev/null) \
+            || [[ -z "${thanos_host}" ]]; then
+            log "ERROR: Cannot discover the hosted-mgmt thanos-querier route"
+            return 1
+        fi
+        METRICS_URL="https://${thanos_host}/api/v1/query"
+    fi
+
+    if ! METRICS_TOKEN=$(lease_oc whoami -t 2>/dev/null) || [[ -z "${METRICS_TOKEN}" ]]; then
+        log "ERROR: Cannot obtain the lease manager token for metrics queries"
+        return 1
+    fi
+}
+
+prometheus_query() {
+    local query="$1" response value
+
+    if [[ -z "${METRICS_TOKEN}" ]]; then
+        init_metrics_client || return 1
+    fi
+
+    if ! response=$(curl --fail --silent --show-error --retry 2 \
+        --connect-timeout 10 --max-time 30 \
+        --header "Authorization: Bearer ${METRICS_TOKEN}" \
+        --get --data-urlencode "query=${query}" "${METRICS_URL}"); then
+        log "ERROR: Metrics query failed"
+        return 1
+    fi
+
+    if ! value=$(echo "${response}" | jq -er '
+        select(.status == "success")
+        | .data.result
+        | select(length == 1)
+        | .[0].value[1]
+        | select(test("^[0-9]+([.][0-9]+)?$"))
+    '); then
+        log "ERROR: Metrics query returned no single numeric result"
+        return 1
+    fi
+
+    echo "${value}"
+}
+
+query_pool_utilization() {
+    local type="$1" env="$2" window="$3" query
+
+    query='max_over_time((100 * ((count by (label_rosa_cluster_lease_type, label_rosa_cluster_lease_env) (max by (configmap, label_rosa_cluster_lease_type, label_rosa_cluster_lease_env, label_rosa_cluster_lease_status) (kube_configmap_labels{namespace="'"${LEASE_NAMESPACE}"'", label_rosa_cluster_lease_managed="true", label_rosa_cluster_lease_type="'"${type}"'", label_rosa_cluster_lease_env="'"${env}"'", label_rosa_cluster_lease_status="in-use"}))) or (count by (label_rosa_cluster_lease_type, label_rosa_cluster_lease_env) (max by (configmap, label_rosa_cluster_lease_type, label_rosa_cluster_lease_env, label_rosa_cluster_lease_status) (kube_configmap_labels{namespace="'"${LEASE_NAMESPACE}"'", label_rosa_cluster_lease_managed="true", label_rosa_cluster_lease_type="'"${type}"'", label_rosa_cluster_lease_env="'"${env}"'", label_rosa_cluster_lease_status=~"available|in-use"})) * 0)) / count by (label_rosa_cluster_lease_type, label_rosa_cluster_lease_env) (max by (configmap, label_rosa_cluster_lease_type, label_rosa_cluster_lease_env, label_rosa_cluster_lease_status) (kube_configmap_labels{namespace="'"${LEASE_NAMESPACE}"'", label_rosa_cluster_lease_managed="true", label_rosa_cluster_lease_type="'"${type}"'", label_rosa_cluster_lease_env="'"${env}"'", label_rosa_cluster_lease_status=~"available|in-use"})) )['"${window}"':30s])'
+
+    prometheus_query "${query}"
+}
+
+float_greater_or_equal() {
+    awk -v left="$1" -v right="$2" 'BEGIN { exit !(left >= right) }'
+}
+
+float_less_or_equal() {
+    awk -v left="$1" -v right="$2" 'BEGIN { exit !(left <= right) }'
+}
+
+float_max() {
+    awk -v left="$1" -v right="$2" 'BEGIN { if (left > right) print left; else print right }'
+}
+
+build_autoscaling_desired() {
+    local pools_jsonl="$1" actual_cms="$2"
+    local pool_json prefix type env region version machine_type
+    local min_replicas max_replicas up_threshold down_threshold up_window down_window
+    local current provisioning in_use usable current_utilization target
+    local up_utilization down_utilization reason replica name
+
+    if ! echo "${pools_jsonl}" | jq -s -e '
+        length > 0
+        and all(.[];
+            (. | type == "object")
+            and (.type | type == "string")
+            and (.env | type == "string")
+            and (.["name-prefix"] | type == "string")
+        )
+    ' >/dev/null 2>&1; then
+        log "ERROR: autoscaling-pools is empty or invalid"
+        return 1
+    fi
+
+    if [[ $(echo "${pools_jsonl}" | jq -s '[group_by(.type + "\u0000" + .env)[] | select(length > 1)] | length') -ne 0 ]]; then
+        log "ERROR: autoscaling-pools contains duplicate (type, env) entries"
+        return 1
+    fi
+    if [[ $(echo "${pools_jsonl}" | jq -s '[group_by(.["name-prefix"])[] | select(length > 1)] | length') -ne 0 ]]; then
+        log "ERROR: autoscaling-pools contains duplicate name-prefix values"
+        return 1
+    fi
+
+    while IFS= read -r pool_json; do
+        [[ -z "${pool_json}" ]] && continue
+
+        prefix=$(echo "${pool_json}" | jq -r '.["name-prefix"] // ""')
+        type=$(echo "${pool_json}" | jq -r '.type // ""')
+        env=$(echo "${pool_json}" | jq -r '.env // ""')
+        region=$(echo "${pool_json}" | jq -r '.region // ""')
+        version=$(echo "${pool_json}" | jq -r '.version // ""')
+        machine_type=$(echo "${pool_json}" | jq -r '.["machine-type"] // ""')
+        min_replicas=$(echo "${pool_json}" | jq -r '.["min-replicas"] // ""')
+        max_replicas=$(echo "${pool_json}" | jq -r '.["max-replicas"] // ""')
+        up_threshold=$(echo "${pool_json}" | jq -r '.["scale-up-threshold"] // ""')
+        down_threshold=$(echo "${pool_json}" | jq -r '.["scale-down-threshold"] // ""')
+        up_window=$(echo "${pool_json}" | jq -r '.["scale-up-window"] // "30m"')
+        down_window=$(echo "${pool_json}" | jq -r '.["scale-down-window"] // "6h"')
+
+        if [[ ! "${prefix}" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || (( ${#prefix} > 59 )); then
+            log "ERROR: Invalid autoscaling name-prefix: ${prefix}"
+            return 1
+        fi
+        if [[ ! "${type}" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ ]] \
+            || [[ ! "${env}" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ ]] \
+            || [[ ! "${region}" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ ]] \
+            || [[ -z "${version}" || -z "${machine_type}" ]]; then
+            log "ERROR: Invalid autoscaling pool identity or cluster settings for ${prefix}"
+            return 1
+        fi
+        if [[ ! "${min_replicas}" =~ ^[0-9]+$ || ! "${max_replicas}" =~ ^[0-9]+$ ]] \
+            || (( min_replicas < 1 || min_replicas > max_replicas || max_replicas > 99 )); then
+            log "ERROR: Invalid min/max replicas for ${type}/${env}: ${min_replicas}/${max_replicas}"
+            return 1
+        fi
+        if [[ ! "${up_threshold}" =~ ^[0-9]+$ || ! "${down_threshold}" =~ ^[0-9]+$ ]] \
+            || (( down_threshold < 0 || up_threshold > 100 || down_threshold >= up_threshold )); then
+            log "ERROR: Invalid utilization thresholds for ${type}/${env}: down=${down_threshold}, up=${up_threshold}"
+            return 1
+        fi
+        if [[ ! "${up_window}" =~ ^[1-9][0-9]*[smhdwy]$ || ! "${down_window}" =~ ^[1-9][0-9]*[smhdwy]$ ]]; then
+            log "ERROR: Invalid autoscaling window for ${type}/${env}: ${up_window}/${down_window}"
+            return 1
+        fi
+
+        current=$(echo "${actual_cms}" | jq --arg type "${type}" --arg env "${env}" '
+            [.items[] | select(
+                .metadata.labels["rosa-cluster-lease/type"] == $type
+                and .metadata.labels["rosa-cluster-lease/env"] == $env
+            )] | length
+        ')
+        provisioning=$(echo "${actual_cms}" | jq --arg type "${type}" --arg env "${env}" '
+            [.items[] | select(
+                .metadata.labels["rosa-cluster-lease/type"] == $type
+                and .metadata.labels["rosa-cluster-lease/env"] == $env
+                and .metadata.labels["rosa-cluster-lease/status"] == "provisioning"
+            )] | length
+        ')
+        in_use=$(echo "${actual_cms}" | jq --arg type "${type}" --arg env "${env}" '
+            [.items[] | select(
+                .metadata.labels["rosa-cluster-lease/type"] == $type
+                and .metadata.labels["rosa-cluster-lease/env"] == $env
+                and .metadata.labels["rosa-cluster-lease/status"] == "in-use"
+            )] | length
+        ')
+        usable=$(echo "${actual_cms}" | jq --arg type "${type}" --arg env "${env}" '
+            [.items[] | select(
+                .metadata.labels["rosa-cluster-lease/type"] == $type
+                and .metadata.labels["rosa-cluster-lease/env"] == $env
+                and (
+                    .metadata.labels["rosa-cluster-lease/status"] == "available"
+                    or .metadata.labels["rosa-cluster-lease/status"] == "in-use"
+                )
+            )] | length
+        ')
+
+        target=${current}
+        reason="within thresholds"
+        if (( current < min_replicas )); then
+            target=${min_replicas}
+            reason="below minimum"
+        elif (( current > max_replicas )); then
+            target=$((current - 1))
+            reason="above maximum"
+        elif (( provisioning > 0 )); then
+            reason="provisioning in progress"
+        elif (( usable == 0 )); then
+            reason="no usable capacity; holding until health reconciliation"
+        else
+            current_utilization=$(awk -v used="${in_use}" -v capacity="${usable}" 'BEGIN { printf "%.6f", 100 * used / capacity }')
+            if ! up_utilization=$(query_pool_utilization "${type}" "${env}" "${up_window}"); then
+                log "ERROR: Cannot calculate scale-up utilization for ${type}/${env}; refusing to change autoscaled desired state"
+                return 1
+            fi
+            up_utilization=$(float_max "${up_utilization}" "${current_utilization}")
+            if float_greater_or_equal "${up_utilization}" "${up_threshold}"; then
+                if (( current < max_replicas )); then
+                    target=$((current + 1))
+                    reason="peak ${up_window} utilization ${up_utilization}% >= ${up_threshold}%"
+                else
+                    reason="scale-up threshold reached but pool is at maximum"
+                fi
+            elif (( current == min_replicas )); then
+                reason="below scale-up threshold and pool is at minimum"
+            else
+                if ! down_utilization=$(query_pool_utilization "${type}" "${env}" "${down_window}"); then
+                    log "ERROR: Cannot calculate scale-down utilization for ${type}/${env}; refusing to change autoscaled desired state"
+                    return 1
+                fi
+                down_utilization=$(float_max "${down_utilization}" "${current_utilization}")
+                if float_less_or_equal "${down_utilization}" "${down_threshold}"; then
+                    target=$((current - 1))
+                    reason="peak ${down_window} utilization ${down_utilization}% <= ${down_threshold}%"
+                fi
+            fi
+        fi
+
+        log "AUTOSCALE: ${type}/${env} current=${current} target=${target} min=${min_replicas} max=${max_replicas}: ${reason}"
+
+        for ((replica = 1; replica <= target; replica++)); do
+            printf -v name '%s-%02d' "${prefix}" "${replica}"
+            echo "${pool_json}" | jq -c --arg name "${name}" '
+                {
+                    name: $name,
+                    env: .env,
+                    region: .region,
+                    type: .type,
+                    version: .version,
+                    "channel-group": (.["channel-group"] // "stable"),
+                    "compute-nodes": (.["compute-nodes"] // "2"),
+                    "machine-type": .["machine-type"]
+                }
+                + (if has("oidc-config-id") then {"oidc-config-id": .["oidc-config-id"]} else {} end)
+                + (if has("account-role-prefix") then {"account-role-prefix": .["account-role-prefix"]} else {} end)
+            '
+        done
+    done <<< "${pools_jsonl}"
 }
 
 ocm_get_cluster() {
@@ -466,44 +750,60 @@ log "Phase 1: Reading desired state"
 DESIRED_CM=$(lease_oc get configmap rosa-cluster-lease-config -n "${LEASE_NAMESPACE}" -o json 2>/dev/null || echo "")
 if [[ -z "${DESIRED_CM}" ]]; then
     log "ERROR: rosa-cluster-lease-config ConfigMap not found in ${LEASE_NAMESPACE}"
-    log "Create it with a 'desired-clusters' data key containing YAML cluster definitions"
+    log "Create it with autoscaling-enabled and desired-clusters"
     exit 1
 fi
 
-if ! DESIRED_YAML=$(echo "${DESIRED_CM}" | jq -er '.data["desired-clusters"]'); then
-    log "ERROR: desired-clusters key missing from rosa-cluster-lease-config"
+CONFIG_AUTOSCALING_ENABLED=$(echo "${DESIRED_CM}" | jq -r '.data["autoscaling-enabled"] // "false"')
+if [[ -z "${AUTOSCALING_ENABLED}" ]]; then
+    AUTOSCALING_ENABLED=${CONFIG_AUTOSCALING_ENABLED}
+fi
+if [[ "${AUTOSCALING_ENABLED}" != "true" && "${AUTOSCALING_ENABLED}" != "false" ]]; then
+    log "ERROR: AUTOSCALING_ENABLED must be true or false, got: ${AUTOSCALING_ENABLED}"
     exit 1
 fi
-
-if ! DESIRED_NAMES=$(echo "${DESIRED_YAML}" | python3 -c "
-import sys, json, re
-
-def parse_yaml_list(text):
-    clusters, current = [], {}
-    for line in text.strip().split('\n'):
-        m = re.match(r'\s*-\s+([\w][\w-]*):\s*(.*)', line)
-        if m:
-            if current: clusters.append(current)
-            current = {m.group(1): m.group(2).strip().strip('\"')}
-            continue
-        m = re.match(r'\s+([\w][\w-]*):\s*(.*)', line)
-        if m:
-            current[m.group(1)] = m.group(2).strip().strip('\"')
-        elif line.strip() and not line.lstrip().startswith('#'):
-            raise ValueError(f'Unexpected line: {line!r}')
-    if current: clusters.append(current)
-    return clusters
-
-for c in parse_yaml_list(sys.stdin.read()):
-    print(json.dumps(c))
-"); then
-    log "ERROR: Failed to parse desired-clusters YAML"
-    exit 1
+if [[ "${AUTOSCALING_ENABLED}" == "true" ]]; then
+    log "Autoscaling mode enabled"
+    AUTOSCALING_CM=$(lease_oc get configmap rosa-cluster-lease-autoscaling-config -n "${LEASE_NAMESPACE}" -o json 2>/dev/null || echo "")
+    if [[ -z "${AUTOSCALING_CM}" ]]; then
+        log "ERROR: rosa-cluster-lease-autoscaling-config ConfigMap not found in ${LEASE_NAMESPACE}"
+        exit 1
+    fi
+    if ! AUTOSCALING_YAML=$(echo "${AUTOSCALING_CM}" | jq -er '.data["autoscaling-pools"]'); then
+        log "ERROR: autoscaling-pools key missing from rosa-cluster-lease-autoscaling-config"
+        exit 1
+    fi
+    if ! AUTOSCALING_POOLS=$(echo "${AUTOSCALING_YAML}" | parse_yaml_list); then
+        log "ERROR: Failed to parse autoscaling-pools YAML"
+        exit 1
+    fi
+    if ! AUTOSCALING_ACTUAL_CMS=$(lease_oc get configmap -n "${LEASE_NAMESPACE}" -l "rosa-cluster-lease/managed=true" -o json 2>/dev/null); then
+        log "ERROR: Cannot read the current lease inventory; refusing to calculate autoscaled desired state"
+        exit 1
+    fi
+    if ! init_metrics_client; then
+        log "ERROR: Cannot initialize hosted-mgmt metrics access"
+        exit 1
+    fi
+    if ! DESIRED_NAMES=$(build_autoscaling_desired "${AUTOSCALING_POOLS}" "${AUTOSCALING_ACTUAL_CMS}"); then
+        log "ERROR: Failed to build autoscaled desired state"
+        exit 1
+    fi
+else
+    log "Static mode enabled"
+    if ! DESIRED_YAML=$(echo "${DESIRED_CM}" | jq -er '.data["desired-clusters"]'); then
+        log "ERROR: desired-clusters key missing from rosa-cluster-lease-config"
+        exit 1
+    fi
+    if ! DESIRED_NAMES=$(echo "${DESIRED_YAML}" | parse_yaml_list); then
+        log "ERROR: Failed to parse desired-clusters YAML"
+        exit 1
+    fi
 fi
 
-DESIRED_COUNT=$(echo "${DESIRED_NAMES}" | grep -c '{' || echo "0")
+DESIRED_COUNT=$(echo "${DESIRED_NAMES}" | jq -s 'length')
 if [[ "${DESIRED_COUNT}" -eq 0 ]]; then
-    log "ERROR: desired-clusters is empty, refusing to reconcile (would decommission all clusters)"
+    log "ERROR: Selected desired state is empty, refusing to reconcile (would decommission all clusters)"
     exit 1
 fi
 log "Desired clusters: ${DESIRED_COUNT}"
